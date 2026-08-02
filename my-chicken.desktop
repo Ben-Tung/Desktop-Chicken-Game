@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=my-chicken
+Comment=A little chicken family that lives on your desktop
+Exec=python3 /home/ben/Personal/desktop-chicken/chicken_pet.py
+Icon=/home/ben/Personal/desktop-chicken/my-chicken-icon.png
+Terminal=false
+Categories=Game;

@@ -21,11 +21,14 @@ Built primarily for macOS (true per-pixel window transparency via
 transparency out of stock Tk, so there it falls back to a plain
 neutral-colored window instead of a garish sky-blue one.
 """
+import json
 import math
 import os
 import platform
 import random
 import tkinter as tk
+
+SAVE_PATH = os.path.join(os.path.expanduser("~"), ".chicken_pet_save.json")
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SHEET_PATH = os.path.join(SCRIPT_DIR, "assets", "chicken_family.png")
@@ -82,7 +85,7 @@ EGG_INCUBATION_TICKS = (150, 260)
 # incubate or hatch, just sit (using a single recolored egg frame) until
 # clicked for a cash payout, or MONEY_EGG_LIFETIME_TICKS passes and they
 # vanish unclaimed
-MONEY_EGG_CHANCE = 0.5
+MONEY_EGG_CHANCE = 0.70
 MONEY_PER_EGG = 5
 MONEY_EGG_LIFETIME_TICKS = round(120_000 / TICK_MS)  # fixed 2 minutes, independent of a normal egg's incubation
 MONEY_EGG_COL = 2  # which column of the egg sprite (0-3) gets recolored gold
@@ -104,6 +107,38 @@ MONEY_COUNTER_FONT = ("Arial", 15, "bold")
 MONEY_COUNTER_TEXT_COLOR = "#ffd85e"
 MONEY_COUNTER_BG_COLOR = "#3b2b20"
 MONEY_COUNTER_BORDER_COLOR = "#1a120c"
+
+# -- barn menu (right-click the barn -- the only way to close the app) ---
+# styled like the same little wood-sign look as the money counter
+BARN_MENU_ITEMS = (("Shop", "shop"), ("Save & Quit", "save"), ("Reset & Quit", "reset"), ("Cancel", "cancel"))
+BARN_MENU_W = 150
+BARN_MENU_ITEM_H = 34
+BARN_MENU_PAD = 6
+BARN_MENU_FONT = ("Arial", 13, "bold")
+BARN_MENU_TEXT_COLOR = MONEY_COUNTER_TEXT_COLOR
+BARN_MENU_BG_COLOR = MONEY_COUNTER_BG_COLOR
+BARN_MENU_BORDER_COLOR = MONEY_COUNTER_BORDER_COLOR
+BARN_MENU_HOVER_COLOR = "#5a4330"
+
+# -- shop (opened from the barn menu) -------------------------------------
+# text-only for now, no hat/nametag sprites yet -- just spends money
+SHOP_ITEMS = (
+    ("Straw Hat", 20),
+    ("Top Hat", 20),
+    ("Party Hat", 20),
+    ("Wizard Hat", 20),
+    ("Cowboy Hat", 20),
+    ("Nametag", 50),
+)
+SHOP_W = 220
+SHOP_ITEM_H = 30
+SHOP_TITLE_H = 34
+SHOP_PAD = 6
+SHOP_FONT = ("Arial", 12, "bold")
+SHOP_TITLE_FONT = ("Arial", 15, "bold")
+SHOP_AFFORD_COLOR = MONEY_COUNTER_TEXT_COLOR
+SHOP_UNAFFORD_COLOR = "#c0524a"
+SHOP_HOVER_COLOR = BARN_MENU_HOVER_COLOR
 
 # row 2, columns 1/2 (1-indexed) are ground-shadow blobs, not hatching
 # frames -- a small one sized for the chick, a bigger one for full adults
@@ -273,16 +308,6 @@ def _tile_v(canvas, img, y0, y1, cx):
     while y < y1:
         canvas.create_image(cx, y, anchor="n", image=img)
         y += h
-
-
-def _bind_quit(canvas, world):
-    # <Button-3> (right-click) is unreliable on macOS trackpads/mice --
-    # bind the common secondary-click equivalents too so it works
-    # regardless of platform or input device
-    handler = lambda e: world.quit_all()
-    canvas.bind("<Button-3>", handler)
-    canvas.bind("<Button-2>", handler)
-    canvas.bind("<Control-Button-1>", handler)
 
 
 def load_assets(root):
@@ -502,8 +527,23 @@ class World:
         self.pen_bounds = None   # (left, top, right, bottom) screen-absolute wall centerlines
         self.pen_gap = None      # (gap_left, gap_right) screen-absolute x-range of the bottom opening
         self.obstacles = []      # list of (left, top, right, bottom) solid rects -- barn, feed bag
+        self._merged_obstacles_cache = {}  # size -> (obstacles count when cached, merged rects)
         self.money = 0
         self.popups = []
+
+    def merged_obstacles(self, size):
+        """_merge_close_rects(self.obstacles, size), cached per chicken size.
+        self.obstacles only ever grows (barn + feed bag, added once at
+        startup, never removed), so a plain count check is enough to know
+        the cached merge is still valid -- avoids redoing this (up to 3x
+        per tick per hungry chicken, between _move/_hunger_tick/
+        _steer_toward) when nothing has actually changed."""
+        cached = self._merged_obstacles_cache.get(size)
+        if cached is not None and cached[0] == len(self.obstacles):
+            return cached[1]
+        merged = _merge_close_rects(self.obstacles, size)
+        self._merged_obstacles_cache[size] = (len(self.obstacles), merged)
+        return merged
 
     def spawn_chicken(self, variant, x, y):
         c = Chicken(self, variant, x, y)
@@ -567,6 +607,28 @@ class World:
         if self.shutting_down and not self.population:
             self.root.destroy()
 
+    def save_and_quit(self):
+        # only the chicken count and money are kept -- no positions, no
+        # in-progress eggs/incubation; next launch just spawns that many
+        # chickens fresh (see _load_save/main)
+        data = {
+            "chicken_count": sum(1 for e in self.population if isinstance(e, Chicken)),
+            "money": self.money,
+        }
+        try:
+            with open(SAVE_PATH, "w") as f:
+                json.dump(data, f)
+        except OSError:
+            pass  # best-effort -- don't block quitting over a save failure
+        self.quit_all()
+
+    def reset_and_quit(self):
+        try:
+            os.remove(SAVE_PATH)
+        except OSError:
+            pass  # no save file to remove, or couldn't -- next launch is a fresh install either way
+        self.quit_all()
+
 
 class Egg:
     def __init__(self, world, x, y, is_money=False):
@@ -578,7 +640,6 @@ class Egg:
         self.canvas = tk.Canvas(self.win, width=size, height=size, highlightthickness=0, bg=bg)
         self.canvas.pack()
         self.sprite_item = self.canvas.create_image(0, 0, anchor="nw")
-        _bind_quit(self.canvas, self.world)
 
         self.win.geometry(f"{size}x{size}+{int(x)}+{int(y)}")
         self.win.update_idletasks()
@@ -663,7 +724,6 @@ class MoneyPopup:
             w / 2, h / 2, text=f"+${amount}", font=MONEY_POPUP_FONT,
             fill=_rgb_to_hex(MONEY_POPUP_COLOR_START),
         )
-        _bind_quit(self.canvas, world)
 
         self.x = cx - w / 2
         self.y = cy - h / 2
@@ -708,7 +768,6 @@ class Seed:
         self.canvas.create_image(0, 0, anchor="nw", image=img)
         self.canvas.bind("<ButtonPress-1>", self.on_press)
         self.canvas.bind("<B1-Motion>", self.on_drag)
-        _bind_quit(self.canvas, self.world)
 
         self.win.geometry(f"{self.size}x{self.size}+{int(x)}+{int(y)}")
         self.win.update_idletasks()
@@ -761,7 +820,6 @@ class FeedBag:
         self.canvas.bind("<ButtonPress-1>", self.on_press)
         self.canvas.bind("<B1-Motion>", self.on_drag)
         self.canvas.bind("<ButtonRelease-1>", self.on_release)
-        _bind_quit(self.canvas, self.world)
 
         self.win.geometry(f"{self.w}x{self.h}+{int(x)}+{int(y)}")
         self.win.update_idletasks()
@@ -831,7 +889,8 @@ class Pen:
         self.win, bg = _make_window(world.root)
         self.canvas = tk.Canvas(self.win, width=int(win_w), height=int(win_h), highlightthickness=0, bg=bg)
         self.canvas.pack()
-        _bind_quit(self.canvas, world)
+        self._menu = None  # open BarnMenu popup, if any (right-click the barn)
+        self._shop = None  # open ShopMenu popup, if any (opened from the barn menu)
 
         grass = assets["grass"]
         _tile_fill(self.canvas, grass, 0, 0, win_w, win_h)
@@ -849,7 +908,13 @@ class Pen:
         bag_x0 = barn_x0 + barn_w + BARN_BAG_GAP
         bag_y0 = barn_y0 + barn_h - bag_h  # bottom-align with the barn
 
-        self.canvas.create_image(barn_x0, barn_y0, anchor="nw", image=barn)
+        self.barn_item = self.canvas.create_image(barn_x0, barn_y0, anchor="nw", image=barn)
+        # the barn is the only thing that can close the app -- right-click
+        # (or the Button-2/Ctrl-click equivalents) pops up a Save/Reset
+        # menu. Bound to just this canvas item, not the whole canvas, so
+        # right-clicking the grass or fence around it does nothing
+        for seq in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
+            self.canvas.tag_bind(self.barn_item, seq, self._on_barn_right_click)
 
         # money counter: a little sign floating just above the barn's roof,
         # the most visible spot in the pen
@@ -915,6 +980,183 @@ class Pen:
     def update_money(self, amount):
         self.canvas.itemconfig(self.money_text_item, text=f"${amount}")
 
+    def _on_barn_right_click(self, event):
+        if self.world.shutting_down or self._menu is not None or self._shop is not None:
+            return
+        self._menu = BarnMenu(self.world, event.x_root, event.y_root, self._clear_menu, self._open_shop)
+
+    def _clear_menu(self):
+        self._menu = None
+
+    def _open_shop(self, screen_x, screen_y):
+        if self._shop is not None:
+            return
+        self._shop = ShopMenu(self.world, screen_x, screen_y, self._clear_shop)
+
+    def _clear_shop(self):
+        self._shop = None
+
+
+class BarnMenu:
+    """Small pixel-art-styled popup (same wood-sign look as the money
+    counter) offering Shop / Save & Quit / Reset & Quit / Cancel -- opened
+    by right-clicking the barn, the only way to close the app. Dismissed
+    by any of its own options, Escape, or clicking anywhere else (losing
+    focus)."""
+
+    def __init__(self, world, screen_x, screen_y, on_dismiss, on_shop):
+        self.world = world
+        self.on_dismiss = on_dismiss
+        self.on_shop = on_shop
+        self.done = False
+
+        w = BARN_MENU_W
+        h = BARN_MENU_PAD * 2 + BARN_MENU_ITEM_H * len(BARN_MENU_ITEMS)
+        self.win, bg = _make_window(world.root)
+        self.canvas = tk.Canvas(self.win, width=w, height=h, highlightthickness=0, bg=bg)
+        self.canvas.pack()
+        self.canvas.create_rectangle(
+            1, 1, w - 1, h - 1, fill=BARN_MENU_BG_COLOR, outline=BARN_MENU_BORDER_COLOR, width=2,
+        )
+
+        for i, (label, action) in enumerate(BARN_MENU_ITEMS):
+            y0 = BARN_MENU_PAD + i * BARN_MENU_ITEM_H
+            y1 = y0 + BARN_MENU_ITEM_H
+            hit = self.canvas.create_rectangle(3, y0, w - 3, y1, fill="", outline="")
+            text = self.canvas.create_text(
+                w / 2, (y0 + y1) / 2, text=label, font=BARN_MENU_FONT, fill=BARN_MENU_TEXT_COLOR,
+            )
+            for item in (hit, text):
+                self.canvas.tag_bind(item, "<Enter>", lambda e, r=hit: self.canvas.itemconfig(r, fill=BARN_MENU_HOVER_COLOR))
+                self.canvas.tag_bind(item, "<Leave>", lambda e, r=hit: self.canvas.itemconfig(r, fill=""))
+                self.canvas.tag_bind(item, "<Button-1>", lambda e, a=action: self._choose(a))
+
+        x = _clamp(screen_x, 0, world.screen_w - w)
+        y = _clamp(screen_y, 0, world.screen_h - h)
+        self.origin_x, self.origin_y = x, y  # reused as the shop popup's own position, if chosen
+        self.win.geometry(f"{w}x{h}+{int(x)}+{int(y)}")
+        self.win.lift()
+        self.win.update_idletasks()
+        self.win.focus_force()
+        self.win.bind("<Escape>", lambda e: self._choose("cancel"))
+        # losing focus (clicking anywhere else) dismisses the menu, same as
+        # Cancel -- bound after a short delay so the focus grab above
+        # settling in doesn't itself fire a spurious FocusOut immediately
+        world.root.after(150, self._arm_focus_dismiss)
+
+    def _arm_focus_dismiss(self):
+        if not self.done:
+            self.win.bind("<FocusOut>", lambda e: self._choose("cancel"))
+
+    def _choose(self, action):
+        if self.done:
+            return
+        self.done = True
+        self.win.destroy()
+        self.on_dismiss()
+        # deferred via after_idle rather than called directly: save/reset
+        # both end in quit_all(), which (with no chickens left to play a
+        # death animation first) can destroy the whole app synchronously
+        # -- doing that while still unwinding this very callback, on the
+        # canvas item whose own window we just destroyed above, corrupts
+        # Tcl's internal state. Deferring lets this callback return to the
+        # event loop first, same as any other "widget destroys itself"
+        # pattern.
+        if action == "save":
+            self.world.root.after_idle(self.world.save_and_quit)
+        elif action == "reset":
+            self.world.root.after_idle(self.world.reset_and_quit)
+        elif action == "shop":
+            self.on_shop(self.origin_x, self.origin_y)
+
+
+class ShopMenu:
+    """Small pixel-art-styled popup (same wood-sign look as the barn menu)
+    listing cosmetic items to buy with money -- text-only for now, no
+    hat/nametag sprites yet, just spends money. Opened from the barn
+    menu's Shop option. Affordable items are gold, unaffordable ones are
+    dimmed red; clicking an unaffordable item does nothing."""
+
+    def __init__(self, world, screen_x, screen_y, on_dismiss):
+        self.world = world
+        self.on_dismiss = on_dismiss
+        self.done = False
+
+        w = SHOP_W
+        h = SHOP_PAD * 2 + SHOP_TITLE_H + (len(SHOP_ITEMS) + 1) * SHOP_ITEM_H
+        self.win, bg = _make_window(world.root)
+        self.canvas = tk.Canvas(self.win, width=w, height=h, highlightthickness=0, bg=bg)
+        self.canvas.pack()
+        self.canvas.create_rectangle(
+            1, 1, w - 1, h - 1, fill=BARN_MENU_BG_COLOR, outline=BARN_MENU_BORDER_COLOR, width=2,
+        )
+        self.canvas.create_text(
+            w / 2, SHOP_PAD + SHOP_TITLE_H / 2, text="Shop", font=SHOP_TITLE_FONT, fill=BARN_MENU_TEXT_COLOR,
+        )
+        self.canvas.create_line(
+            SHOP_PAD, SHOP_PAD + SHOP_TITLE_H, w - SHOP_PAD, SHOP_PAD + SHOP_TITLE_H, fill=BARN_MENU_BORDER_COLOR,
+        )
+
+        self.rows = []  # (name_item, price_item, price) per row, for refreshing affordability colors
+        y = SHOP_PAD + SHOP_TITLE_H
+        for name, price in SHOP_ITEMS:
+            y0, y1 = y, y + SHOP_ITEM_H
+            hit = self.canvas.create_rectangle(3, y0, w - 3, y1, fill="", outline="")
+            name_item = self.canvas.create_text(12, (y0 + y1) / 2, text=name, font=SHOP_FONT, anchor="w")
+            price_item = self.canvas.create_text(w - 12, (y0 + y1) / 2, text=f"${price}", font=SHOP_FONT, anchor="e")
+            for it in (hit, name_item, price_item):
+                self.canvas.tag_bind(it, "<Enter>", lambda e, r=hit: self.canvas.itemconfig(r, fill=SHOP_HOVER_COLOR))
+                self.canvas.tag_bind(it, "<Leave>", lambda e, r=hit: self.canvas.itemconfig(r, fill=""))
+                self.canvas.tag_bind(it, "<Button-1>", lambda e, pr=price: self._buy(pr))
+            self.rows.append((name_item, price_item, price))
+            y = y1
+
+        y0, y1 = y, y + SHOP_ITEM_H
+        exit_hit = self.canvas.create_rectangle(3, y0, w - 3, y1, fill="", outline="")
+        exit_text = self.canvas.create_text(
+            w / 2, (y0 + y1) / 2, text="Exit", font=SHOP_FONT, fill=BARN_MENU_TEXT_COLOR,
+        )
+        for it in (exit_hit, exit_text):
+            self.canvas.tag_bind(it, "<Enter>", lambda e: self.canvas.itemconfig(exit_hit, fill=SHOP_HOVER_COLOR))
+            self.canvas.tag_bind(it, "<Leave>", lambda e: self.canvas.itemconfig(exit_hit, fill=""))
+            self.canvas.tag_bind(it, "<Button-1>", lambda e: self._close())
+
+        self._refresh_colors()
+
+        x = _clamp(screen_x, 0, world.screen_w - w)
+        y_pos = _clamp(screen_y, 0, world.screen_h - h)
+        self.win.geometry(f"{w}x{h}+{int(x)}+{int(y_pos)}")
+        self.win.lift()
+        self.win.update_idletasks()
+        self.win.focus_force()
+        self.win.bind("<Escape>", lambda e: self._close())
+        world.root.after(150, self._arm_focus_dismiss)
+
+    def _arm_focus_dismiss(self):
+        if not self.done:
+            self.win.bind("<FocusOut>", lambda e: self._close())
+
+    def _refresh_colors(self):
+        for name_item, price_item, price in self.rows:
+            color = SHOP_AFFORD_COLOR if self.world.money >= price else SHOP_UNAFFORD_COLOR
+            self.canvas.itemconfig(name_item, fill=color)
+            self.canvas.itemconfig(price_item, fill=color)
+
+    def _buy(self, price):
+        if self.done or self.world.money < price:
+            return
+        self.world.money -= price
+        if self.world.pen is not None:
+            self.world.pen.update_money(self.world.money)
+        self._refresh_colors()
+
+    def _close(self):
+        if self.done:
+            return
+        self.done = True
+        self.win.destroy()
+        self.on_dismiss()
+
 
 class Chicken:
     def __init__(self, world, variant, x, y):
@@ -936,6 +1178,7 @@ class Chicken:
         self.dying = False
         self.death_frame = 0
         self.death_hold = 0
+        self._after_id = None  # pending root.after id for the next tick() call
 
         self.hungry = False
         self.hunger_cooldown = 0
@@ -964,7 +1207,11 @@ class Chicken:
         self.canvas.bind("<ButtonPress-1>", self.on_press)
         self.canvas.bind("<B1-Motion>", self.on_drag)
         self.canvas.bind("<ButtonRelease-1>", self.on_release)
-        _bind_quit(self.canvas, self.world)
+        # right-click (or the Button-2/Ctrl-click equivalents) deletes just
+        # this one chicken, with its feather-burst death animation -- it no
+        # longer closes the app (only right-clicking the barn does that)
+        for seq in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
+            self.canvas.bind(seq, self.on_right_click)
 
         self.win.geometry(f"{self.size}x{self.size}+{int(self.x)}+{int(self.y)}")
         self.win.update_idletasks()
@@ -1014,6 +1261,11 @@ class Chicken:
             self._start_scamper()
         else:
             self.pick_new_behavior()
+
+    def on_right_click(self, event):
+        if self.dying or self.world.shutting_down:
+            return
+        self.start_death()
 
     def _start_scamper(self):
         self.state = "scamper"
@@ -1089,7 +1341,7 @@ class Chicken:
         # for collision -- otherwise a chicken nosing into that narrow gap
         # can get wedged in the crack, with each obstacle's own resolution
         # shoving it back toward the other one forever
-        for rect in _merge_close_rects(self.world.obstacles, self.size):
+        for rect in self.world.merged_obstacles(self.size):
             self._resolve_obstacle(rect)
 
         if self.vx != 0:
@@ -1318,7 +1570,7 @@ class Chicken:
         # straight out to the nearest edge of that clearance zone, same
         # principle as the fence clearance above
         clearance = self.size / 2 - EAT_DISTANCE + 6
-        for ox0, oy0, ox1, oy1 in _merge_close_rects(self.world.obstacles, self.size):
+        for ox0, oy0, ox1, oy1 in self.world.merged_obstacles(self.size):
             cx0, cy0, cx1, cy1 = ox0 - clearance, oy0 - clearance, ox1 + clearance, oy1 + clearance
             if not (cx0 <= target_cx <= cx1 and cy0 <= target_cy <= cy1):
                 continue
@@ -1412,7 +1664,6 @@ class Chicken:
         itself if the direct line is clear, or a waypoint around whichever
         obstacle -- the pen fence, the barn, the feed bag -- is in the way.
         """
-        obstacles = self.world.obstacles
         pb = self.world.pen_bounds
         if pb is not None:
             fl, ft, fr, fb = pb
@@ -1548,7 +1799,7 @@ class Chicken:
         # remaining obstacles: the barn and feed bag (the fence itself was
         # already handled above, as a dedicated step)
         pad = self.size / 2 + 6
-        for ox0, oy0, ox1, oy1 in _merge_close_rects(obstacles, self.size):
+        for ox0, oy0, ox1, oy1 in self.world.merged_obstacles(self.size):
             ix0, iy0, ix1, iy1 = ox0 - pad, oy0 - pad, ox1 + pad, oy1 + pad
             # whether a detour is needed at all is decided against the RAW
             # box, same reasoning as the corner validation below -- checking
@@ -1719,6 +1970,17 @@ class Chicken:
         self._sync_bubble()
 
     def start_death(self):
+        # cancel whatever tick was already scheduled from the normal
+        # walk/eat/etc loop before forcing an immediate one below --
+        # otherwise that stale callback fires later on top of the death
+        # sequence's own chain, double-advancing the feather animation and
+        # potentially touching this window again after it's destroyed
+        if self._after_id is not None:
+            try:
+                self.world.root.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
         self.dying = True
         self.dragging = False
         if self.bubble_win is not None:
@@ -1744,7 +2006,7 @@ class Chicken:
                 self.world.remove(self)
                 self.world._maybe_finish_shutdown()
                 return
-        self.world.root.after(TICK_MS, self.tick)
+        self._after_id = self.world.root.after(TICK_MS, self.tick)
 
     def _scamper_tick(self):
         # a startled scamper always runs its full course, even if the
@@ -1798,7 +2060,47 @@ class Chicken:
                     self.pick_new_behavior()
 
         self.draw()
-        self.world.root.after(TICK_MS, self.tick)
+        self._after_id = self.world.root.after(TICK_MS, self.tick)
+
+
+def _load_save():
+    """(chicken_count, money) from SAVE_PATH, or the fresh-install default
+    (1 chicken, $0) if there's no save file (including right after a
+    Reset, which deletes it) or it can't be read."""
+    try:
+        with open(SAVE_PATH) as f:
+            data = json.load(f)
+        count = _clamp(int(data["chicken_count"]), 0, MAX_POPULATION)
+        money = max(0, int(data["money"]))
+        return count, money
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return 1, 0
+
+
+def _spawn_start_chickens(world, count, adult_size):
+    fl, ft, fr, fb = world.pen_bounds
+    if count == 1:
+        # matches the original single-chicken fresh-install spot exactly:
+        # centered inside the pen, on the open grass below the barn
+        x = _clamp((fl + fr) / 2 - adult_size / 2, fl, fr - adult_size)
+        y = _clamp(fb - 90 - adult_size / 2, ft, fb - adult_size)
+        world.spawn_chicken(random.choice(ADULT_VARIANTS), x, y)
+        return
+    # a saved count other than 1 (or 0) has no single "natural" spot --
+    # scatter them randomly inside the pen instead, nudging away from the
+    # barn/feed bag footprint where possible (not load-bearing: any
+    # overlap just gets pushed clear the first time that chicken moves)
+    for _ in range(count):
+        x, y = fl, ft
+        for _try in range(8):
+            x = random.uniform(fl, fr - adult_size)
+            y = random.uniform(ft, fb - adult_size)
+            if not any(
+                x < ox1 and x + adult_size > ox0 and y < oy1 and y + adult_size > oy0
+                for ox0, oy0, ox1, oy1 in world.obstacles
+            ):
+                break
+        world.spawn_chicken(random.choice(ADULT_VARIANTS), x, y)
 
 
 def main():
@@ -1812,29 +2114,20 @@ def main():
     screen_cy = (world.screen_h - BOTTOM_MARGIN) / 2
     world.pen = Pen(world, screen_cx, screen_cy)
 
-    # first chicken spawns inside the pen, on the open grass below the barn,
-    # and (via pen_bounds) can't walk through the fence -- only out the gap
-    fl, ft, fr, fb = world.pen_bounds
-    adult_size = CELL * VARIANT_ZOOM[ADULT_VARIANTS[0]]
-    x = _clamp((fl + fr) / 2 - adult_size / 2, fl, fr - adult_size)
-    y = _clamp(fb - 90 - adult_size / 2, ft, fb - adult_size)
-    c = world.spawn_chicken(random.choice(ADULT_VARIANTS), x, y)
-
-    # feed bag: placed beside the barn by the Pen itself
+    # feed bag: placed beside the barn by the Pen itself -- set up before
+    # spawning chickens so a saved count > 1 can be scattered clear of it
     bag_img = world.assets["feedbag"]
     bag_x, bag_y = world.pen.feedbag_pos
     world.feedbag = FeedBag(world, bag_x, bag_y)
     world.obstacles.append((bag_x, bag_y, bag_x + bag_img.width(), bag_y + bag_img.height()))
 
-    def recheck():
-        print(
-            f"[window] 2s later -- pos=+{c.win.winfo_x()}+{c.win.winfo_y()} "
-            f"size={c.win.winfo_width()}x{c.win.winfo_height()} "
-            f"viewable={c.win.winfo_viewable()} mapped={c.win.winfo_ismapped()} "
-            f"exists={c.win.winfo_exists()} state={c.win.state()}"
-        )
+    chicken_count, money = _load_save()
+    adult_size = CELL * VARIANT_ZOOM[ADULT_VARIANTS[0]]
+    _spawn_start_chickens(world, chicken_count, adult_size)
 
-    root.after(2000, recheck)
+    world.money = money
+    world.pen.update_money(world.money)
+
     root.mainloop()
 
 

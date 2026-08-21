@@ -2,9 +2,11 @@
 
 Side project to have some desktop chickens!
 
-A little pixel-art chicken family that lives on your desktop. Each chicken,
-egg, seed, and prop is its own tiny borderless window, so they wander around
-right on top of your desktop rather than inside a single game window.
+A little pixel-art chicken family, in its own resizable window. Every
+chicken, egg, seed, and prop is a plain item on one shared canvas -- no more
+separate floating windows per entity. The window can be resized, but never
+smaller than the fenced pen itself; growing it reveals more free-range grass
+around the pen.
 
 ## Running it
 
@@ -30,20 +32,26 @@ folder next to the script either way).
   disappears for a cash payout, shown as a counter above the barn.
 - Drag a chicken to pick it up and move it; a quick click (not a drag)
   startles it into a fast scamper.
-- Right-click (or middle-click, or Ctrl+click) any chicken to shoo the whole
-  flock away and quit -- each one bursts into feathers before it goes.
+- Right-click (or middle-click, or Ctrl+click) a chicken to delete just that
+  one, with a feather-burst animation.
+- Right-click the barn for a Shop / Save & Quit / Reset & Quit menu -- it's
+  the only way to close the app. Save keeps your chicken count and money for
+  next launch; Reset wipes it for a fresh start.
+- The shop (opened from the barn menu) sells a few cosmetic hats and a
+  nametag; affordable items show in gold, unaffordable ones in red.
 - The flock lives in a fenced, grassy pen with a barn and feed bag, with a
-  gap in the fence they can wander out of onto the rest of the desktop.
+  gap in the fence they can wander out of onto the free-range grass beyond
+  it. Shrink the window and a chicken caught outside gets teleported back
+  inside the fence.
 
 ## Platform notes
 
-Built and tested primarily on Linux and macOS. Neither platform gets true
-per-pixel window transparency in practice (macOS's Tk `-transparent`
-attribute turned out to be unreliable across Tk versions, and plain X11
-doesn't have a standard equivalent), so every window falls back to a plain
-neutral-colored box instead of a fully transparent one. Windows may get real
-colorkey transparency via `-transparentcolor`, though this hasn't been
-tested as thoroughly.
+Everything is drawn as items on a single shared canvas with a normal, opaque
+background, so there's nothing platform-specific about how it renders --
+unlike an earlier version of this app, which gave each entity its own
+transparent floating window and had to work around per-platform window
+transparency quirks. Built and tested primarily on Linux and macOS; should
+work identically on Windows.
 
 ## Project layout
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A little pixel-art chicken family that lives on your desktop.
+"""A little pixel-art chicken family, in its own resizable window.
 
 Uses the "chicken_family" sprite sheet (egg / baby chick / adult color
 variants) plus feedbag.png / speechbubble.png in assets/. Adult chickens
@@ -11,20 +11,21 @@ chick, and grows up into a randomly-colored adult -- so the flock slowly
 grows and diversifies on its own.
 
 Left-click (a quick click, not a drag) startles a chicken into a fast
-scamper; drag to pick one up and move it. Right-click any of them to
-shoo the whole flock away and quit -- each one bursts into feathers
-before it goes.
+scamper; drag to pick one up and move it. Right-click a chicken to
+delete just that one, with a feather-burst animation. Right-click the
+barn for a Shop / Save & Quit / Reset & Quit menu -- it's the only way
+to close the app.
 
-Built primarily for macOS (true per-pixel window transparency via
-`-transparent`). Also works on Windows (colorkey transparency). Plain X11
-(Linux) doesn't have a reliable, standard way to get per-pixel window
-transparency out of stock Tk, so there it falls back to a plain
-neutral-colored window instead of a garish sky-blue one.
+The window can be resized, but never smaller than the fenced pen itself;
+growing it reveals more free-range grass around the pen.
+
+Everything is drawn as items on a single shared canvas (no more
+per-entity floating windows), so there's no window transparency to fake
+and nothing platform-specific about how it renders.
 """
 import json
 import math
 import os
-import platform
 import random
 import tkinter as tk
 
@@ -41,10 +42,12 @@ BARN_PATH = os.path.join(SCRIPT_DIR, "assets", "barn.png")
 CELL = 16  # native pixel size of one sprite frame in the sheet
 TICK_MS = 90
 
-TRANSPARENT_KEY = "#ff00ff"  # Windows colorkey stand-in for "no pixel here"
-FALLBACK_BG = "#d9d9d9"      # neutral box used only if no real transparency is available
-
-BOTTOM_MARGIN = 40  # keep clear of the taskbar-ish area
+CANVAS_BG_COLOR = "#3b7d4f"  # grass tile's dominant color -- shown only for the
+                              # instant before a newly-exposed resize area is tiled
+INITIAL_WINDOW_MARGIN = (240, 180)  # extra width/height beyond the pen's own
+                                     # footprint, so a strip of free-range grass is
+                                     # visible on first launch (capped to the monitor)
+RESIZE_DEBOUNCE_MS = 60  # settle time after the last <Configure> before re-tiling
 
 MAX_POPULATION = 40
 
@@ -219,8 +222,10 @@ PEN_INTERIOR_W = 1280
 PEN_INTERIOR_H = 840
 PEN_GAP_W = 220         # width of the opening in the bottom fence, centered
 PEN_PAD = 40            # window padding around the interior so post/rail art isn't clipped
-PEN_SCREEN_FRACTION = 0.94  # cap the pen's window to this fraction of the screen, scaling
-                             # the whole layout down proportionally if it wouldn't otherwise fit
+PEN_SCREEN_FRACTION = 0.94  # one-time startup safety scale: shrinks the whole pen
+                             # layout proportionally only if the monitor itself is too
+                             # small to fit it at full size (see World.__init__); the
+                             # window is freely resizable afterward regardless
 BARN_TOP_INSET = 110    # gap between the top fence wall and the barn's back edge --
                          # this is the walkway a chicken can pass through "behind" the barn
 BARN_BAG_GAP = 20       # horizontal gap between the barn and the feed bag beside it
@@ -280,14 +285,14 @@ def _recolor(src, color_map, master):
     return dst
 
 
-def _tile_fill(canvas, img, x0, y0, x1, y1):
+def _tile_fill(canvas, img, x0, y0, x1, y1, tags=None):
     """Repeat img (anchored nw) to cover the [x0,y0)-[x1,y1) region."""
     w, h = img.width(), img.height()
     y = y0
     while y < y1:
         x = x0
         while x < x1:
-            canvas.create_image(x, y, anchor="nw", image=img)
+            canvas.create_image(x, y, anchor="nw", image=img, tags=tags)
             x += w
         y += h
 
@@ -468,68 +473,231 @@ def _zoom_for(variant):
     return BABY_ZOOM if variant == "baby" else VARIANT_ZOOM[variant]
 
 
-_logged_transparency_status = False
-_logged_window_geometry = False
-
-
-def _make_window(root):
-    global _logged_transparency_status
-    win = tk.Toplevel(root)
-    win.overrideredirect(True)
-    win.attributes("-topmost", True)
-
-    system = platform.system()
-    bg = FALLBACK_BG
-    status = None
-    if system == "Darwin":
-        # Aqua's "-transparent" attribute is unreliable in practice --
-        # confirmed broken across multiple Tk versions (9.0.3 rendered
-        # garbled/ghosted content, 8.6.13 rendered nothing at all, even
-        # though Tk's own bookkeeping reported the window as correctly
-        # sized/positioned/mapped in both cases). Falling back to a
-        # plain background like Linux gets is far more reliable than
-        # chasing that further.
-        bg = FALLBACK_BG
-        status = "skipped (-transparent is unreliable on this Tk/macOS combo), using fallback bg"
-    elif system == "Windows":
-        try:
-            win.wm_attributes("-transparentcolor", TRANSPARENT_KEY)
-            bg = TRANSPARENT_KEY
-            status = "-transparentcolor accepted"
-        except tk.TclError as e:
-            bg = FALLBACK_BG
-            status = f"-transparentcolor FAILED: {e}"
-
-    if status and not _logged_transparency_status:
-        _logged_transparency_status = True
-        print(f"[transparency] platform={system} Tk={root.tk.call('info', 'patchlevel')} -- {status}")
-
-    if bg not in (FALLBACK_BG,):
-        try:
-            win.configure(bg=bg)
-        except tk.TclError:
-            pass
-
-    return win, bg
 
 
 class World:
-    def __init__(self, root):
+    def __init__(self, root, canvas):
         self.root = root
+        self.canvas = canvas
         self.assets = load_assets(root)
-        self.screen_w = root.winfo_screenwidth()
-        self.screen_h = root.winfo_screenheight()
+
+        # the pen's interior is a fixed physical size (PEN_INTERIOR_W/H),
+        # only ever shrunk once at startup as a safety fallback if the
+        # monitor itself is too small to fit it -- unlike the window, which
+        # can be freely resized afterward, this layout never changes again
+        # once the app is running (see Pen)
+        monitor_w = root.winfo_screenwidth()
+        monitor_h = root.winfo_screenheight()
+        max_chicken = CELL * max(VARIANT_ZOOM.values())
+        full_w = PEN_INTERIOR_W + 2 * PEN_PAD
+        full_h = PEN_INTERIOR_H + 2 * PEN_PAD
+        avail_w = (monitor_w - max_chicken) * PEN_SCREEN_FRACTION
+        avail_h = (monitor_h - max_chicken) * PEN_SCREEN_FRACTION
+        scale = min(1.0, avail_w / full_w, avail_h / full_h)
+        self.interior_w = PEN_INTERIOR_W * scale
+        self.interior_h = PEN_INTERIOR_H * scale
+        self.gap_w = PEN_GAP_W * scale
+
+        # current live size of the canvas (window content area), canvas-local,
+        # updated as the window is resized
+        self.canvas_w = 0
+        self.canvas_h = 0
+        self.grass_rect = None  # (x0,y0,x1,y1) region currently grass-tiled -- only ever grows
+
+        # the window's last-known on-screen position. Resizing from the top
+        # or left edge moves the WHOLE window (the WM keeps the opposite
+        # edge fixed and slides this one out), which would otherwise drag
+        # every canvas-local-anchored item along with it. Tracking this lets
+        # _apply_resize measure exactly how far the window moved and shift
+        # all content the opposite way to compensate, so the pen visually
+        # stays put no matter which edge is dragged
+        self._last_root_x = None
+        self._last_root_y = None
+
         self.population = []
         self.seeds = []
         self.feedbag = None
         self.shutting_down = False
         self.pen = None
-        self.pen_bounds = None   # (left, top, right, bottom) screen-absolute wall centerlines
-        self.pen_gap = None      # (gap_left, gap_right) screen-absolute x-range of the bottom opening
+        self.pen_bounds = None   # (left, top, right, bottom) canvas-local wall centerlines
+        self.pen_gap = None      # (gap_left, gap_right) canvas-local x-range of the bottom opening
         self.obstacles = []      # list of (left, top, right, bottom) solid rects -- barn, feed bag
         self._merged_obstacles_cache = {}  # size -> (obstacles count when cached, merged rects)
         self.money = 0
         self.popups = []
+        self._resize_after_id = None
+
+    def _on_configure(self, event):
+        # Two different costs here: keeping the pen visually anchored has
+        # to happen on EVERY <Configure> (there can be dozens per second
+        # during a live drag) or growing/shrinking from the left/top would
+        # visibly lag behind the mouse and then snap into place once the
+        # drag settled -- unlike the right/bottom edges, which need no
+        # compensation at all and were always smooth. Re-tiling grass and
+        # teleporting stray entities are comparatively expensive and don't
+        # need to happen every single intermediate frame, so those stay
+        # debounced until the size actually settles.
+        self._sync_position()
+        if self._resize_after_id is not None:
+            try:
+                self.root.after_cancel(self._resize_after_id)
+            except Exception:
+                pass
+        self._resize_after_id = self.root.after(RESIZE_DEBOUNCE_MS, self._finish_resize)
+
+    def _sync_position(self):
+        new_w, new_h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        root_x, root_y = self.root.winfo_x(), self.root.winfo_y()
+
+        # compensate for the window itself having moved on screen -- this
+        # is what keeps the pen visually fixed regardless of which edge got
+        # dragged, instead of being anchored to whichever corner happens to
+        # sit at canvas-local (0,0). A plain window move (no size change)
+        # is left alone; only a real resize gets compensated
+        size_changed = new_w != self.canvas_w or new_h != self.canvas_h
+        if size_changed and self._last_root_x is not None:
+            dx = self._last_root_x - root_x
+            dy = self._last_root_y - root_y
+            if dx or dy:
+                self._shift_everything(dx, dy)
+        self._last_root_x, self._last_root_y = root_x, root_y
+        self.canvas_w, self.canvas_h = new_w, new_h
+
+        # safety net: growing from one edge and then shrinking back from a
+        # *different* edge is two independent drags, so the screen-fixed
+        # compensation above (which only tracks net window movement) can
+        # legitimately leave the pen partially or fully outside the visible
+        # canvas. minsize guarantees the pen's own footprint always fits --
+        # only its position might not -- so clamp it back into view rather
+        # than let it get stranded off-screen. Done every frame too, so it
+        # never visibly pokes past the edge even mid-drag
+        if self.pen is not None and self.pen_bounds is not None:
+            fl, ft, fr, fb = self.pen_bounds
+            pen_x0, pen_y0 = fl - PEN_PAD, ft - PEN_PAD
+            pen_x1, pen_y1 = pen_x0 + self.pen.win_w, pen_y0 + self.pen.win_h
+            clamp_dx = clamp_dy = 0
+            if pen_x0 < 0:
+                clamp_dx = -pen_x0
+            elif pen_x1 > new_w:
+                clamp_dx = new_w - pen_x1
+            if pen_y0 < 0:
+                clamp_dy = -pen_y0
+            elif pen_y1 > new_h:
+                clamp_dy = new_h - pen_y1
+            if clamp_dx or clamp_dy:
+                self._shift_everything(clamp_dx, clamp_dy)
+
+    def _finish_resize(self):
+        self._resize_after_id = None
+        new_w, new_h = self.canvas_w, self.canvas_h  # already current, via _sync_position
+
+        # extend grass tiling to cover the now-visible canvas -- only the
+        # newly-exposed strips (on whichever side(s) actually grew), never
+        # a full re-tile. grass_rect only ever grows to a superset of
+        # itself: re-exposing an area the window already reached once (by
+        # shrinking back out again) needs no work, those tiles were never
+        # removed, just temporarily off-canvas
+        self._extend_grass(0, 0, new_w, new_h)
+
+        # anything now outside the visible canvas -- on any of the four
+        # sides, since a shrink after growing from the top/left can push
+        # content to negative coordinates just as easily as past the
+        # right/bottom edge -- gets teleported back inside the fence
+        for entity in list(self.population):
+            if isinstance(entity, Chicken):
+                if not entity.dying and self._out_of_bounds(entity.x, entity.y, entity.size, new_w, new_h):
+                    entity.teleport_into_pen()
+            elif isinstance(entity, Egg):
+                size = CELL * BABY_ZOOM
+                if not entity.collected and self._out_of_bounds(entity.x, entity.y, size, new_w, new_h):
+                    entity.x, entity.y = _random_pen_spot(self, size)
+                    self.canvas.coords(entity.sprite_item, entity.x, entity.y)
+        for seed in list(self.seeds):
+            if not seed.eaten and self._out_of_bounds(seed.x, seed.y, seed.size, new_w, new_h):
+                x, y = _random_pen_spot(self, seed.size)
+                seed.move_to(x, y)
+
+    @staticmethod
+    def _out_of_bounds(x, y, size, canvas_w, canvas_h):
+        return x < 0 or y < 0 or x + size > canvas_w or y + size > canvas_h
+
+    def _extend_grass(self, x0, y0, x1, y1):
+        """Grow self.grass_rect (the region currently grass-tiled) to cover
+        [x0,y0)-[x1,y1) too, tiling only whatever strip(s) weren't already
+        covered. Handles growth on any side (or several at once), unlike a
+        simple bottom-right-only high-water mark -- necessary now that
+        _shift_everything can reveal new area on the left/top just as
+        easily as the right/bottom."""
+        grass = self.assets["grass"]
+        if self.grass_rect is None:
+            _tile_fill(self.canvas, grass, x0, y0, x1, y1, tags="grass")
+            self.grass_rect = (x0, y0, x1, y1)
+            self.canvas.tag_lower("grass")
+            return
+
+        gx0, gy0, gx1, gy1 = self.grass_rect
+        tx0, ty0, tx1, ty1 = min(x0, gx0), min(y0, gy0), max(x1, gx1), max(y1, gy1)
+        grew = False
+        if ty0 < gy0:
+            _tile_fill(self.canvas, grass, gx0, ty0, gx1, gy0, tags="grass")
+            gy0 = ty0
+            grew = True
+        if ty1 > gy1:
+            _tile_fill(self.canvas, grass, gx0, gy1, gx1, ty1, tags="grass")
+            gy1 = ty1
+            grew = True
+        if tx0 < gx0:
+            _tile_fill(self.canvas, grass, tx0, gy0, gx0, gy1, tags="grass")
+            gx0 = tx0
+            grew = True
+        if tx1 > gx1:
+            _tile_fill(self.canvas, grass, gx1, gy0, tx1, gy1, tags="grass")
+            gx1 = tx1
+            grew = True
+        self.grass_rect = (gx0, gy0, gx1, gy1)
+        if grew:
+            # freshly-created tiles land on top of the stacking order by
+            # default -- push the whole "grass" group back under everything
+            self.canvas.tag_lower("grass")
+
+    def _shift_everything(self, dx, dy):
+        """Translate every canvas item and every entity's tracked position
+        by (dx, dy) -- a pure rigid-body shift used to compensate for the
+        window itself having moved during a resize, so the pen appears not
+        to move at all."""
+        self.canvas.move("all", dx, dy)
+        for entity in self.population:
+            entity.x += dx
+            entity.y += dy
+        for seed in self.seeds:
+            seed.x += dx
+            seed.y += dy
+        for popup in self.popups:
+            popup.x += dx
+            popup.y += dy
+        if self.feedbag is not None:
+            self.feedbag.x += dx
+            self.feedbag.y += dy
+        self.obstacles = [(ox0 + dx, oy0 + dy, ox1 + dx, oy1 + dy) for ox0, oy0, ox1, oy1 in self.obstacles]
+        # obstacle coordinates just changed (same count, so the count-keyed
+        # cache in merged_obstacles() wouldn't otherwise notice) -- drop it
+        self._merged_obstacles_cache = {}
+        if self.pen_bounds is not None:
+            fl, ft, fr, fb = self.pen_bounds
+            self.pen_bounds = (fl + dx, ft + dy, fr + dx, fb + dy)
+        if self.pen_gap is not None:
+            gx0, gx1 = self.pen_gap
+            self.pen_gap = (gx0 + dx, gx1 + dx)
+        if self.grass_rect is not None:
+            gx0, gy0, gx1, gy1 = self.grass_rect
+            self.grass_rect = (gx0 + dx, gy0 + dy, gx1 + dx, gy1 + dy)
+        if self.pen is not None:
+            bx0, by0, bx1, by1 = self.pen.barn_rect
+            self.pen.barn_rect = (bx0 + dx, by0 + dy, bx1 + dx, by1 + dy)
+            for popup in (self.pen._menu, self.pen._shop):
+                if popup is not None:
+                    px0, py0, px1, py1 = popup.bbox
+                    popup.bbox = (px0 + dx, py0 + dy, px1 + dx, py1 + dy)
 
     def merged_obstacles(self, size):
         """_merge_close_rects(self.obstacles, size), cached per chicken size.
@@ -587,20 +755,17 @@ class World:
             if isinstance(entity, Chicken):
                 entity.start_death()
             else:
-                entity.win.destroy()
+                self.canvas.delete(entity.sprite_item)
                 self.remove(entity)
         for seed in list(self.seeds):
-            seed.win.destroy()
+            self.canvas.delete(seed.sprite_item)
         self.seeds.clear()
         for popup in list(self.popups):
-            popup.win.destroy()
+            self.canvas.delete(popup.circle_item, popup.text_item)
         self.popups.clear()
         if self.feedbag is not None:
-            self.feedbag.win.destroy()
+            self.canvas.delete(self.feedbag.sprite_item)
             self.feedbag = None
-        if self.pen is not None:
-            self.pen.win.destroy()
-            self.pen = None
         self._maybe_finish_shutdown()
 
     def _maybe_finish_shutdown(self):
@@ -634,24 +799,17 @@ class Egg:
     def __init__(self, world, x, y, is_money=False):
         self.world = world
         self.is_money = is_money
-        size = CELL * BABY_ZOOM
         self.x, self.y = x, y
-        self.win, bg = _make_window(world.root)
-        self.canvas = tk.Canvas(self.win, width=size, height=size, highlightthickness=0, bg=bg)
-        self.canvas.pack()
-        self.sprite_item = self.canvas.create_image(0, 0, anchor="nw")
-
-        self.win.geometry(f"{size}x{size}+{int(x)}+{int(y)}")
-        self.win.update_idletasks()
+        self.canvas = world.canvas
+        self.sprite_item = self.canvas.create_image(x, y, anchor="nw")
 
         self.age = 0
         self.collected = False
         if is_money:
             # no incubation stages -- just sits there, static, waiting to
             # be clicked, until its fixed lifetime runs out
-            self.canvas.bind("<Button-1>", self.on_click)
+            self.canvas.tag_bind(self.sprite_item, "<Button-1>", self.on_click)
             self.canvas.itemconfig(self.sprite_item, image=self.world.assets["egg_money"])
-            self.win.update_idletasks()
         else:
             self.incubation = random.randint(*EGG_INCUBATION_TICKS)
             self.draw()
@@ -662,14 +820,13 @@ class Egg:
         idx = _clamp(int(frac * 4), 0, 3)
         frame = self.world.assets["egg"][idx]
         self.canvas.itemconfig(self.sprite_item, image=frame)
-        self.win.update_idletasks()
 
     def on_click(self, event):
         if self.collected:
             return
         self.collected = True
         self.world.remove(self)
-        self.win.destroy()
+        self.canvas.delete(self.sprite_item)
         size = CELL * BABY_ZOOM
         self.world.add_money(MONEY_PER_EGG, self.x + size / 2, self.y + size / 2)
 
@@ -680,7 +837,7 @@ class Egg:
         if self.is_money:
             if self.age >= MONEY_EGG_LIFETIME_TICKS:
                 self.world.remove(self)
-                self.win.destroy()
+                self.canvas.delete(self.sprite_item)
                 return
             self.world.root.after(TICK_MS, self.tick)
             return
@@ -688,7 +845,7 @@ class Egg:
         if self.age >= self.incubation:
             self.world.spawn_chicken("baby", self.x, self.y)
             self.world.remove(self)
-            self.win.destroy()
+            self.canvas.delete(self.sprite_item)
             return
 
         self.draw()
@@ -697,39 +854,37 @@ class Egg:
 
 class MoneyPopup:
     """A little "+$5" on a solid circular badge that rises and fades out
-    where a money egg was collected. Plain floating text with nothing but
-    the window's own flat background behind it turned out to be too easy
-    to miss against a real desktop; a solid badge shape reads clearly
-    regardless of what's underneath. There's no real per-pixel window
-    transparency available on this platform (see _make_window), so
-    "fades out" is simulated by blending the badge and text colors toward
-    the window's own flat background color over its short lifetime,
-    rather than a true alpha fade. It also re-lifts itself every tick,
-    like every other moving entity, so an actively-moving chicken nearby
-    can't end up stacked on top of it for the rest of its short life."""
+    where a money egg was collected. Plain floating text with nothing
+    behind it turned out to be too easy to miss; a solid badge shape reads
+    clearly regardless. "Fades out" is simulated by blending the badge and
+    text colors toward the canvas's own flat background color over its
+    short lifetime, rather than a true alpha fade -- simple, and the popup
+    only ever sits over flat grass, never arbitrary content, so a real
+    alpha blend wouldn't look any different. It also re-raises itself
+    every tick, like every other moving entity, so an actively-moving
+    chicken nearby can't end up stacked on top of it for the rest of its
+    short life."""
 
     def __init__(self, world, amount, cx, cy):
         self.world = world
+        self.canvas = world.canvas
         w, h = MONEY_POPUP_SIZE
-        self.win, bg = _make_window(world.root)
+        bg = self.canvas.cget("bg")
         self.bg_rgb = _hex_to_rgb(bg) if bg.startswith("#") else (0xd9, 0xd9, 0xd9)
-        self.canvas = tk.Canvas(self.win, width=w, height=h, highlightthickness=0, bg=bg)
-        self.canvas.pack()
-        pad = 2
-        self.circle_item = self.canvas.create_oval(
-            pad, pad, w - pad, h - pad,
-            fill=_rgb_to_hex(MONEY_POPUP_CIRCLE_RGB), outline=_rgb_to_hex(MONEY_POPUP_OUTLINE_RGB), width=2,
-        )
-        self.text_item = self.canvas.create_text(
-            w / 2, h / 2, text=f"+${amount}", font=MONEY_POPUP_FONT,
-            fill=_rgb_to_hex(MONEY_POPUP_COLOR_START),
-        )
 
         self.x = cx - w / 2
         self.y = cy - h / 2
-        self.win.geometry(f"{w}x{h}+{int(self.x)}+{int(self.y)}")
-        self.win.lift()
-        self.win.update_idletasks()
+        pad = 2
+        self.circle_item = self.canvas.create_oval(
+            self.x + pad, self.y + pad, self.x + w - pad, self.y + h - pad,
+            fill=_rgb_to_hex(MONEY_POPUP_CIRCLE_RGB), outline=_rgb_to_hex(MONEY_POPUP_OUTLINE_RGB), width=2,
+        )
+        self.text_item = self.canvas.create_text(
+            self.x + w / 2, self.y + h / 2, text=f"+${amount}", font=MONEY_POPUP_FONT,
+            fill=_rgb_to_hex(MONEY_POPUP_COLOR_START),
+        )
+        self.canvas.tag_raise(self.circle_item)
+        self.canvas.tag_raise(self.text_item)
 
         self.age = 0
         self.rise_per_tick = MONEY_POPUP_RISE_TOTAL / MONEY_POPUP_DURATION_TICKS
@@ -739,7 +894,7 @@ class MoneyPopup:
         self.age += 1
         if self.age >= MONEY_POPUP_DURATION_TICKS:
             self.world.remove_popup(self)
-            self.win.destroy()
+            self.canvas.delete(self.circle_item, self.text_item)
             return
 
         self.y -= self.rise_per_tick
@@ -749,9 +904,12 @@ class MoneyPopup:
         outline_color = _blend_rgb(MONEY_POPUP_OUTLINE_RGB, self.bg_rgb, frac)
         self.canvas.itemconfig(self.text_item, fill=_rgb_to_hex(text_color))
         self.canvas.itemconfig(self.circle_item, fill=_rgb_to_hex(circle_color), outline=_rgb_to_hex(outline_color))
-        self.win.geometry(f"+{int(self.x)}+{int(self.y)}")
-        self.win.lift()
-        self.win.update_idletasks()
+        w, h = MONEY_POPUP_SIZE
+        pad = 2
+        self.canvas.coords(self.circle_item, self.x + pad, self.y + pad, self.x + w - pad, self.y + h - pad)
+        self.canvas.coords(self.text_item, self.x + w / 2, self.y + h / 2)
+        self.canvas.tag_raise(self.circle_item)
+        self.canvas.tag_raise(self.text_item)
         self.world.root.after(TICK_MS, self.tick)
 
 
@@ -762,15 +920,10 @@ class Seed:
         img = world.assets["seed"][variant]
         self.size = img.width()
         self.x, self.y = x, y
-        self.win, bg = _make_window(world.root)
-        self.canvas = tk.Canvas(self.win, width=self.size, height=self.size, highlightthickness=0, bg=bg)
-        self.canvas.pack()
-        self.canvas.create_image(0, 0, anchor="nw", image=img)
-        self.canvas.bind("<ButtonPress-1>", self.on_press)
-        self.canvas.bind("<B1-Motion>", self.on_drag)
-
-        self.win.geometry(f"{self.size}x{self.size}+{int(x)}+{int(y)}")
-        self.win.update_idletasks()
+        self.canvas = world.canvas
+        self.sprite_item = self.canvas.create_image(x, y, anchor="nw", image=img)
+        self.canvas.tag_bind(self.sprite_item, "<ButtonPress-1>", self.on_press)
+        self.canvas.tag_bind(self.sprite_item, "<B1-Motion>", self.on_drag)
 
         self.placed = False
         self.age = 0
@@ -779,9 +932,8 @@ class Seed:
 
     def move_to(self, x, y):
         self.x, self.y = x, y
-        self.win.geometry(f"+{int(x)}+{int(y)}")
-        self.win.lift()
-        self.win.update_idletasks()
+        self.canvas.coords(self.sprite_item, x, y)
+        self.canvas.tag_raise(self.sprite_item)
 
     def place(self):
         self.placed = True
@@ -789,11 +941,11 @@ class Seed:
         self.tick()
 
     def on_press(self, event):
-        self._drag_off = (event.x, event.y)
+        self._drag_off = (self.canvas.canvasx(event.x) - self.x, self.canvas.canvasy(event.y) - self.y)
 
     def on_drag(self, event):
         ox, oy = self._drag_off
-        self.move_to(self.win.winfo_x() + (event.x - ox), self.win.winfo_y() + (event.y - oy))
+        self.move_to(self.canvas.canvasx(event.x) - ox, self.canvas.canvasy(event.y) - oy)
 
     def tick(self):
         if self.eaten:
@@ -802,7 +954,7 @@ class Seed:
             self.age += 1
             if self.age >= SEED_TIMEOUT_TICKS:
                 self.world.remove_seed(self)
-                self.win.destroy()
+                self.canvas.delete(self.sprite_item)
                 return
         self.world.root.after(TICK_MS, self.tick)
 
@@ -813,31 +965,26 @@ class FeedBag:
         img = world.assets["feedbag"]
         self.w, self.h = img.width(), img.height()
         self.x, self.y = x, y
-        self.win, bg = _make_window(world.root)
-        self.canvas = tk.Canvas(self.win, width=self.w, height=self.h, highlightthickness=0, bg=bg)
-        self.canvas.pack()
-        self.canvas.create_image(0, 0, anchor="nw", image=img)
-        self.canvas.bind("<ButtonPress-1>", self.on_press)
-        self.canvas.bind("<B1-Motion>", self.on_drag)
-        self.canvas.bind("<ButtonRelease-1>", self.on_release)
-
-        self.win.geometry(f"{self.w}x{self.h}+{int(x)}+{int(y)}")
-        self.win.update_idletasks()
+        self.canvas = world.canvas
+        self.sprite_item = self.canvas.create_image(x, y, anchor="nw", image=img)
+        self.canvas.tag_bind(self.sprite_item, "<ButtonPress-1>", self.on_press)
+        self.canvas.tag_bind(self.sprite_item, "<B1-Motion>", self.on_drag)
+        self.canvas.tag_bind(self.sprite_item, "<ButtonRelease-1>", self.on_release)
 
         self.carrying = None
 
     def on_press(self, event):
         variant = random.randrange(SEED_COUNT)
         size = self.world.assets["seed"][variant].width()
-        x = event.x_root - size // 2
-        y = event.y_root - size // 2
+        x = self.canvas.canvasx(event.x) - size // 2
+        y = self.canvas.canvasy(event.y) - size // 2
         self.carrying = self.world.spawn_seed(variant, x, y)
 
     def on_drag(self, event):
         if self.carrying is None:
             return
         half = self.carrying.size // 2
-        self.carrying.move_to(event.x_root - half, event.y_root - half)
+        self.carrying.move_to(self.canvas.canvasx(event.x) - half, self.canvas.canvasy(event.y) - half)
 
     def on_release(self, event):
         if self.carrying is not None:
@@ -846,54 +993,35 @@ class FeedBag:
 
 
 class Pen:
-    """The home base: a grassy, fenced yard with a barn, centered on screen.
+    """The home base: a grassy, fenced yard with a barn, positioned at a
+    fixed (offset_x, offset_y) within the shared world canvas -- chosen by
+    main() to center the pen in the window's initial size.
 
     The fence blocks chickens from wandering through its walls except for a
-    gap in the bottom edge, which opens onto the rest of the desktop. This
-    is a single big background window -- created before any chicken/seed/
-    feedbag windows so it naturally stacks underneath them.
+    gap in the bottom edge, which opens onto the free-range grass beyond it
+    (revealed as the app window is grown -- see World._apply_resize, which
+    also keeps the pen visually fixed in place regardless of which edge of
+    the window is dragged). Drawn directly onto world.canvas, before any
+    chicken/seed/feedbag items, so it naturally stacks underneath them.
     """
 
-    def __init__(self, world, screen_cx, screen_cy):
+    def __init__(self, world, offset_x, offset_y):
         self.world = world
+        self.canvas = world.canvas
         assets = world.assets
-
-        # scale the whole layout down if the full-size pen wouldn't fit on
-        # screen, rather than letting it run off the edges. Also reserve a
-        # full chicken-size buffer beyond the usual screen margins: a
-        # chicken's own position is separately clamped to the screen (via
-        # BOTTOM_MARGIN), and if the pen's walls ended up placed past that
-        # clamp, a chicken could never actually walk far enough to clear
-        # them -- wedging it permanently at the screen edge
-        max_chicken = CELL * max(VARIANT_ZOOM.values())
-        full_w = PEN_INTERIOR_W + 2 * PEN_PAD
-        full_h = PEN_INTERIOR_H + 2 * PEN_PAD
-        avail_w = (world.screen_w - max_chicken) * PEN_SCREEN_FRACTION
-        avail_h = (world.screen_h - BOTTOM_MARGIN - max_chicken) * PEN_SCREEN_FRACTION
-        scale = min(1.0, avail_w / full_w, avail_h / full_h)
-        interior_w = PEN_INTERIOR_W * scale
-        interior_h = PEN_INTERIOR_H * scale
-        gap_w = PEN_GAP_W * scale
+        interior_w, interior_h, gap_w = world.interior_w, world.interior_h, world.gap_w
 
         win_w = interior_w + 2 * PEN_PAD
         win_h = interior_h + 2 * PEN_PAD
-        win_x = screen_cx - win_w / 2
-        win_y = screen_cy - win_h / 2
 
-        # interior wall centerlines, in window-local canvas coordinates
-        x0, y0 = PEN_PAD, PEN_PAD
-        x1, y1 = PEN_PAD + interior_w, PEN_PAD + interior_h
+        # interior wall centerlines, in canvas-local coordinates
+        x0, y0 = offset_x + PEN_PAD, offset_y + PEN_PAD
+        x1, y1 = x0 + interior_w, y0 + interior_h
         gap_x0 = (x0 + x1) / 2 - gap_w / 2
         gap_x1 = (x0 + x1) / 2 + gap_w / 2
 
-        self.win, bg = _make_window(world.root)
-        self.canvas = tk.Canvas(self.win, width=int(win_w), height=int(win_h), highlightthickness=0, bg=bg)
-        self.canvas.pack()
         self._menu = None  # open BarnMenu popup, if any (right-click the barn)
         self._shop = None  # open ShopMenu popup, if any (opened from the barn menu)
-
-        grass = assets["grass"]
-        _tile_fill(self.canvas, grass, 0, 0, win_w, win_h)
 
         # barn + feed bag sit side by side near the back of the pen, with a
         # walkway between them and the top fence wall (BARN_TOP_INSET deep)
@@ -930,19 +1058,18 @@ class Pen:
 
         self._draw_fence(x0, y0, x1, y1, gap_x0, gap_x1)
 
-        self.win.geometry(f"{int(win_w)}x{int(win_h)}+{int(win_x)}+{int(win_y)}")
-        self.win.update_idletasks()
+        # canvas-local wall centerlines + gap, for chicken movement collision
+        world.pen_bounds = (x0, y0, x1, y1)
+        world.pen_gap = (gap_x0, gap_x1)
 
-        # screen-absolute wall centerlines + gap, for chicken movement collision
-        world.pen_bounds = (win_x + x0, win_y + y0, win_x + x1, win_y + y1)
-        world.pen_gap = (win_x + gap_x0, win_x + gap_x1)
-
-        barn_sx0, barn_sy0 = win_x + barn_x0, win_y + barn_y0
-        self.barn_rect = (barn_sx0, barn_sy0, barn_sx0 + barn_w, barn_sy0 + barn_h)
+        self.barn_rect = (barn_x0, barn_y0, barn_x0 + barn_w, barn_y0 + barn_h)
         world.obstacles.append(self.barn_rect)
 
-        # screen position for main() to place the actual FeedBag entity at
-        self.feedbag_pos = (win_x + bag_x0, win_y + bag_y0)
+        # canvas-local position for main() to place the actual FeedBag entity at
+        self.feedbag_pos = (bag_x0, bag_y0)
+
+        # the pen's own fixed footprint (unaffected by later window resizes)
+        self.win_w, self.win_h = win_w, win_h
 
     def _draw_fence(self, x0, y0, x1, y1, gap_x0, gap_x1):
         post = self.world.assets["fence_post"]
@@ -983,7 +1110,8 @@ class Pen:
     def _on_barn_right_click(self, event):
         if self.world.shutting_down or self._menu is not None or self._shop is not None:
             return
-        self._menu = BarnMenu(self.world, event.x_root, event.y_root, self._clear_menu, self._open_shop)
+        x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        self._menu = BarnMenu(self.world, x, y, self._clear_menu, self._open_shop)
 
     def _clear_menu(self):
         self._menu = None
@@ -1001,67 +1129,76 @@ class BarnMenu:
     """Small pixel-art-styled popup (same wood-sign look as the money
     counter) offering Shop / Save & Quit / Reset & Quit / Cancel -- opened
     by right-clicking the barn, the only way to close the app. Dismissed
-    by any of its own options, Escape, or clicking anywhere else (losing
-    focus)."""
+    by any of its own options, Escape, or clicking anywhere outside it."""
 
     def __init__(self, world, screen_x, screen_y, on_dismiss, on_shop):
         self.world = world
+        self.canvas = world.canvas
         self.on_dismiss = on_dismiss
         self.on_shop = on_shop
         self.done = False
+        self.tag = f"barnmenu{id(self)}"
+        self._outside_binding = None
+        self._escape_binding = None
 
         w = BARN_MENU_W
         h = BARN_MENU_PAD * 2 + BARN_MENU_ITEM_H * len(BARN_MENU_ITEMS)
-        self.win, bg = _make_window(world.root)
-        self.canvas = tk.Canvas(self.win, width=w, height=h, highlightthickness=0, bg=bg)
-        self.canvas.pack()
         self.canvas.create_rectangle(
-            1, 1, w - 1, h - 1, fill=BARN_MENU_BG_COLOR, outline=BARN_MENU_BORDER_COLOR, width=2,
+            1, 1, w - 1, h - 1, fill=BARN_MENU_BG_COLOR, outline=BARN_MENU_BORDER_COLOR, width=2, tags=self.tag,
         )
 
         for i, (label, action) in enumerate(BARN_MENU_ITEMS):
             y0 = BARN_MENU_PAD + i * BARN_MENU_ITEM_H
             y1 = y0 + BARN_MENU_ITEM_H
-            hit = self.canvas.create_rectangle(3, y0, w - 3, y1, fill="", outline="")
+            hit = self.canvas.create_rectangle(3, y0, w - 3, y1, fill="", outline="", tags=self.tag)
             text = self.canvas.create_text(
-                w / 2, (y0 + y1) / 2, text=label, font=BARN_MENU_FONT, fill=BARN_MENU_TEXT_COLOR,
+                w / 2, (y0 + y1) / 2, text=label, font=BARN_MENU_FONT, fill=BARN_MENU_TEXT_COLOR, tags=self.tag,
             )
             for item in (hit, text):
                 self.canvas.tag_bind(item, "<Enter>", lambda e, r=hit: self.canvas.itemconfig(r, fill=BARN_MENU_HOVER_COLOR))
                 self.canvas.tag_bind(item, "<Leave>", lambda e, r=hit: self.canvas.itemconfig(r, fill=""))
                 self.canvas.tag_bind(item, "<Button-1>", lambda e, a=action: self._choose(a))
 
-        x = _clamp(screen_x, 0, world.screen_w - w)
-        y = _clamp(screen_y, 0, world.screen_h - h)
+        x = _clamp(screen_x, 0, world.canvas_w - w)
+        y = _clamp(screen_y, 0, world.canvas_h - h)
         self.origin_x, self.origin_y = x, y  # reused as the shop popup's own position, if chosen
-        self.win.geometry(f"{w}x{h}+{int(x)}+{int(y)}")
-        self.win.lift()
-        self.win.update_idletasks()
-        self.win.focus_force()
-        self.win.bind("<Escape>", lambda e: self._choose("cancel"))
-        # losing focus (clicking anywhere else) dismisses the menu, same as
-        # Cancel -- bound after a short delay so the focus grab above
-        # settling in doesn't itself fire a spurious FocusOut immediately
-        world.root.after(150, self._arm_focus_dismiss)
+        self.canvas.move(self.tag, x, y)
+        self.canvas.tag_raise(self.tag)
+        self.bbox = (x, y, x + w, y + h)
+        # clicking anywhere outside the popup (or Escape) dismisses it, same
+        # as Cancel -- armed after a short delay so the very click that
+        # opened this menu can't immediately dismiss it too
+        world.root.after(50, self._arm_dismiss)
 
-    def _arm_focus_dismiss(self):
-        if not self.done:
-            self.win.bind("<FocusOut>", lambda e: self._choose("cancel"))
+    def _arm_dismiss(self):
+        if self.done:
+            return
+        self._outside_binding = self.canvas.bind("<Button-1>", self._on_outside_click, add="+")
+        self._escape_binding = self.world.root.bind("<Escape>", lambda e: self._choose("cancel"), add="+")
+
+    def _on_outside_click(self, event):
+        x0, y0, x1, y1 = self.bbox
+        ex, ey = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        if not (x0 <= ex <= x1 and y0 <= ey <= y1):
+            self._choose("cancel")
 
     def _choose(self, action):
         if self.done:
             return
         self.done = True
-        self.win.destroy()
+        self.canvas.delete(self.tag)
+        if self._outside_binding is not None:
+            self.canvas.unbind("<Button-1>", self._outside_binding)
+        if self._escape_binding is not None:
+            self.world.root.unbind("<Escape>", self._escape_binding)
         self.on_dismiss()
         # deferred via after_idle rather than called directly: save/reset
         # both end in quit_all(), which (with no chickens left to play a
         # death animation first) can destroy the whole app synchronously
-        # -- doing that while still unwinding this very callback, on the
-        # canvas item whose own window we just destroyed above, corrupts
-        # Tcl's internal state. Deferring lets this callback return to the
-        # event loop first, same as any other "widget destroys itself"
-        # pattern.
+        # -- doing that while still unwinding this very callback, dispatched
+        # for a canvas item we just deleted above, risks corrupting Tcl's
+        # internal state. Deferring lets this callback return to the event
+        # loop first, same as any other "item destroys itself" pattern.
         if action == "save":
             self.world.root.after_idle(self.world.save_and_quit)
         elif action == "reset":
@@ -1079,31 +1216,36 @@ class ShopMenu:
 
     def __init__(self, world, screen_x, screen_y, on_dismiss):
         self.world = world
+        self.canvas = world.canvas
         self.on_dismiss = on_dismiss
         self.done = False
+        self.tag = f"shopmenu{id(self)}"
+        self._outside_binding = None
+        self._escape_binding = None
 
         w = SHOP_W
         h = SHOP_PAD * 2 + SHOP_TITLE_H + (len(SHOP_ITEMS) + 1) * SHOP_ITEM_H
-        self.win, bg = _make_window(world.root)
-        self.canvas = tk.Canvas(self.win, width=w, height=h, highlightthickness=0, bg=bg)
-        self.canvas.pack()
         self.canvas.create_rectangle(
-            1, 1, w - 1, h - 1, fill=BARN_MENU_BG_COLOR, outline=BARN_MENU_BORDER_COLOR, width=2,
+            1, 1, w - 1, h - 1, fill=BARN_MENU_BG_COLOR, outline=BARN_MENU_BORDER_COLOR, width=2, tags=self.tag,
         )
         self.canvas.create_text(
             w / 2, SHOP_PAD + SHOP_TITLE_H / 2, text="Shop", font=SHOP_TITLE_FONT, fill=BARN_MENU_TEXT_COLOR,
+            tags=self.tag,
         )
         self.canvas.create_line(
             SHOP_PAD, SHOP_PAD + SHOP_TITLE_H, w - SHOP_PAD, SHOP_PAD + SHOP_TITLE_H, fill=BARN_MENU_BORDER_COLOR,
+            tags=self.tag,
         )
 
         self.rows = []  # (name_item, price_item, price) per row, for refreshing affordability colors
         y = SHOP_PAD + SHOP_TITLE_H
         for name, price in SHOP_ITEMS:
             y0, y1 = y, y + SHOP_ITEM_H
-            hit = self.canvas.create_rectangle(3, y0, w - 3, y1, fill="", outline="")
-            name_item = self.canvas.create_text(12, (y0 + y1) / 2, text=name, font=SHOP_FONT, anchor="w")
-            price_item = self.canvas.create_text(w - 12, (y0 + y1) / 2, text=f"${price}", font=SHOP_FONT, anchor="e")
+            hit = self.canvas.create_rectangle(3, y0, w - 3, y1, fill="", outline="", tags=self.tag)
+            name_item = self.canvas.create_text(12, (y0 + y1) / 2, text=name, font=SHOP_FONT, anchor="w", tags=self.tag)
+            price_item = self.canvas.create_text(
+                w - 12, (y0 + y1) / 2, text=f"${price}", font=SHOP_FONT, anchor="e", tags=self.tag,
+            )
             for it in (hit, name_item, price_item):
                 self.canvas.tag_bind(it, "<Enter>", lambda e, r=hit: self.canvas.itemconfig(r, fill=SHOP_HOVER_COLOR))
                 self.canvas.tag_bind(it, "<Leave>", lambda e, r=hit: self.canvas.itemconfig(r, fill=""))
@@ -1112,9 +1254,9 @@ class ShopMenu:
             y = y1
 
         y0, y1 = y, y + SHOP_ITEM_H
-        exit_hit = self.canvas.create_rectangle(3, y0, w - 3, y1, fill="", outline="")
+        exit_hit = self.canvas.create_rectangle(3, y0, w - 3, y1, fill="", outline="", tags=self.tag)
         exit_text = self.canvas.create_text(
-            w / 2, (y0 + y1) / 2, text="Exit", font=SHOP_FONT, fill=BARN_MENU_TEXT_COLOR,
+            w / 2, (y0 + y1) / 2, text="Exit", font=SHOP_FONT, fill=BARN_MENU_TEXT_COLOR, tags=self.tag,
         )
         for it in (exit_hit, exit_text):
             self.canvas.tag_bind(it, "<Enter>", lambda e: self.canvas.itemconfig(exit_hit, fill=SHOP_HOVER_COLOR))
@@ -1123,18 +1265,24 @@ class ShopMenu:
 
         self._refresh_colors()
 
-        x = _clamp(screen_x, 0, world.screen_w - w)
-        y_pos = _clamp(screen_y, 0, world.screen_h - h)
-        self.win.geometry(f"{w}x{h}+{int(x)}+{int(y_pos)}")
-        self.win.lift()
-        self.win.update_idletasks()
-        self.win.focus_force()
-        self.win.bind("<Escape>", lambda e: self._close())
-        world.root.after(150, self._arm_focus_dismiss)
+        x = _clamp(screen_x, 0, world.canvas_w - w)
+        y_pos = _clamp(screen_y, 0, world.canvas_h - h)
+        self.canvas.move(self.tag, x, y_pos)
+        self.canvas.tag_raise(self.tag)
+        self.bbox = (x, y_pos, x + w, y_pos + h)
+        world.root.after(50, self._arm_dismiss)
 
-    def _arm_focus_dismiss(self):
-        if not self.done:
-            self.win.bind("<FocusOut>", lambda e: self._close())
+    def _arm_dismiss(self):
+        if self.done:
+            return
+        self._outside_binding = self.canvas.bind("<Button-1>", self._on_outside_click, add="+")
+        self._escape_binding = self.world.root.bind("<Escape>", lambda e: self._close(), add="+")
+
+    def _on_outside_click(self, event):
+        x0, y0, x1, y1 = self.bbox
+        ex, ey = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        if not (x0 <= ex <= x1 and y0 <= ey <= y1):
+            self._close()
 
     def _refresh_colors(self):
         for name_item, price_item, price in self.rows:
@@ -1154,7 +1302,11 @@ class ShopMenu:
         if self.done:
             return
         self.done = True
-        self.win.destroy()
+        self.canvas.delete(self.tag)
+        if self._outside_binding is not None:
+            self.canvas.unbind("<Button-1>", self._outside_binding)
+        if self._escape_binding is not None:
+            self.world.root.unbind("<Escape>", self._escape_binding)
         self.on_dismiss()
 
 
@@ -1193,41 +1345,21 @@ class Chicken:
         self.hunger_episodes = 0
         self.eat_peck_count = 0
         self.eat_hold = 0
-        self.bubble_win = None
-        self.bubble_canvas = None
         self.bubble_item = None
 
-        self.win, bg = _make_window(world.root)
-        self.canvas = tk.Canvas(self.win, width=self.size, height=self.size, highlightthickness=0, bg=bg)
-        self.canvas.pack()
-        self.shadow_item = self.canvas.create_image(0, 0, anchor="nw")
-        self.sprite_item = self.canvas.create_image(0, 0, anchor="nw")
+        self.canvas = world.canvas
+        self.shadow_item = self.canvas.create_image(self.x, self.y, anchor="nw")
+        self.sprite_item = self.canvas.create_image(self.x, self.y, anchor="nw")
         self._update_shadow()
 
-        self.canvas.bind("<ButtonPress-1>", self.on_press)
-        self.canvas.bind("<B1-Motion>", self.on_drag)
-        self.canvas.bind("<ButtonRelease-1>", self.on_release)
+        self.canvas.tag_bind(self.sprite_item, "<ButtonPress-1>", self.on_press)
+        self.canvas.tag_bind(self.sprite_item, "<B1-Motion>", self.on_drag)
+        self.canvas.tag_bind(self.sprite_item, "<ButtonRelease-1>", self.on_release)
         # right-click (or the Button-2/Ctrl-click equivalents) deletes just
         # this one chicken, with its feather-burst death animation -- it no
         # longer closes the app (only right-clicking the barn does that)
         for seq in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
-            self.canvas.bind(seq, self.on_right_click)
-
-        self.win.geometry(f"{self.size}x{self.size}+{int(self.x)}+{int(self.y)}")
-        self.win.update_idletasks()
-
-        global _logged_window_geometry
-        if not _logged_window_geometry:
-            _logged_window_geometry = True
-            print(
-                f"[window] screen={world.screen_w}x{world.screen_h} "
-                f"windowingsystem={world.root.tk.call('tk', 'windowingsystem')} "
-                f"requested=+{int(self.x)}+{int(self.y)} size={self.size}x{self.size} "
-                f"actual_pos=+{self.win.winfo_x()}+{self.win.winfo_y()} "
-                f"actual_size={self.win.winfo_width()}x{self.win.winfo_height()} "
-                f"viewable={self.win.winfo_viewable()} mapped={self.win.winfo_ismapped()} "
-                f"canvas_bg={bg}"
-            )
+            self.canvas.tag_bind(self.sprite_item, seq, self.on_right_click)
 
         self.pick_new_behavior()
         self.tick()
@@ -1236,7 +1368,7 @@ class Chicken:
     def on_press(self, event):
         self.dragging = True
         self.state = "dragged"
-        self._drag_off = (event.x, event.y)
+        self._drag_off = (self.canvas.canvasx(event.x), self.canvas.canvasy(event.y))
         self._drag_start_pos = (self.x, self.y)
         if self.target_seed is not None:
             self.target_seed.claimed_by = None
@@ -1246,11 +1378,13 @@ class Chicken:
         if not self.dragging:
             return
         ox, oy = self._drag_off
-        self.x = self.win.winfo_x() + (event.x - ox)
-        self.y = self.win.winfo_y() + (event.y - oy)
-        self.win.geometry(f"+{int(self.x)}+{int(self.y)}")
-        self.win.lift()
-        self.win.update_idletasks()
+        start_x, start_y = self._drag_start_pos
+        self.x = start_x + (self.canvas.canvasx(event.x) - ox)
+        self.y = start_y + (self.canvas.canvasy(event.y) - oy)
+        self.canvas.coords(self.sprite_item, self.x, self.y)
+        self._update_shadow()
+        self.canvas.tag_raise(self.shadow_item)
+        self.canvas.tag_raise(self.sprite_item)
 
     def on_release(self, event):
         self.dragging = False
@@ -1319,8 +1453,8 @@ class Chicken:
         old_x, old_y = self.x, self.y
         self.x += self.vx
         self.y += self.vy
-        bottom = self.world.screen_h - self.size - BOTTOM_MARGIN
-        right = self.world.screen_w - self.size
+        bottom = self.world.canvas_h - self.size
+        right = self.world.canvas_w - self.size
         if self.x <= 0:
             self.x = 0
             self.vx = abs(self.vx)
@@ -1346,9 +1480,10 @@ class Chicken:
 
         if self.vx != 0:
             self.side = "left" if self.vx > 0 else "right"
-        self.win.geometry(f"+{int(self.x)}+{int(self.y)}")
-        self.win.lift()
-        self.win.update_idletasks()
+        self.canvas.coords(self.sprite_item, self.x, self.y)
+        self._update_shadow()
+        self.canvas.tag_raise(self.shadow_item)
+        self.canvas.tag_raise(self.sprite_item)
 
     def _resolve_obstacle(self, rect):
         # generic solid-rectangle collision: if the tentative move landed
@@ -1433,10 +1568,9 @@ class Chicken:
         # keep it centered on the same spot instead of jumping to a corner
         self.x -= (self.size - old_size) / 2
         self.y -= (self.size - old_size) / 2
-        self.x = _clamp(self.x, 0, self.world.screen_w - self.size)
-        self.y = _clamp(self.y, 0, self.world.screen_h - self.size - BOTTOM_MARGIN)
-        self.canvas.config(width=self.size, height=self.size)
-        self.win.geometry(f"{self.size}x{self.size}+{int(self.x)}+{int(self.y)}")
+        self.x = _clamp(self.x, 0, self.world.canvas_w - self.size)
+        self.y = _clamp(self.y, 0, self.world.canvas_h - self.size)
+        self.canvas.coords(self.sprite_item, self.x, self.y)
         self.growth_ticks = None
         self._update_shadow()
 
@@ -1447,8 +1581,22 @@ class Chicken:
         # being fully covered by it (the shadow art sits right under the
         # character's own footprint in the sheet)
         offset = SHADOW_Y_OFFSET_NATIVE * _zoom_for(self.variant)
-        self.canvas.coords(self.shadow_item, 0, offset)
-        self.win.update_idletasks()
+        self.canvas.coords(self.shadow_item, self.x, self.y + offset)
+
+    def teleport_into_pen(self):
+        """Called when the window has been shrunk out from under this
+        chicken (it was out on the free-range grass beyond the fence, which
+        no longer exists at the new size) -- drop it back inside the pen,
+        same reset on_press already does when a chicken is picked up, so it
+        doesn't try to path back out to wherever it used to be."""
+        self.x, self.y = _random_pen_spot(self.world, self.size)
+        self.canvas.coords(self.sprite_item, self.x, self.y)
+        self._update_shadow()
+        if self.target_seed is not None:
+            self.target_seed.claimed_by = None
+            self.target_seed = None
+        self.detour_point = None
+        self.heading_angle = None
 
     # -- feeding -------------------------------------------------------
     def _acquire_target_seed(self):
@@ -1866,6 +2014,17 @@ class Chicken:
         self.vx = self.vy = 0.0
         self.eat_peck_count = 0
         self.eat_hold = 0
+        # face the seed deterministically, rather than trusting whatever
+        # self.side happened to be left at from the last walking tick --
+        # _hunger_tick returns as soon as it detects arrival, before it
+        # ever reaches its own end-of-tick facing update, so self.side
+        # would otherwise be up to one tick stale (or, if the final
+        # approach heading was near-vertical, could carry over an even
+        # older value via the FACE_DEADZONE branch). approach_side already
+        # encodes which side of the seed the chicken is meant to end up
+        # on, which is exactly what should determine which way it faces
+        # to peck at it.
+        self.side = self.approach_side
 
     def _eating_tick(self):
         self.eat_hold += 1
@@ -1880,7 +2039,7 @@ class Chicken:
         if seed is not None:
             seed.eaten = True
             self.world.remove_seed(seed)
-            seed.win.destroy()
+            self.canvas.delete(seed.sprite_item)
         self.target_seed = None
         self.episode_seeds_eaten += 1
         if self.episode_seeds_eaten < SEEDS_PER_HUNGER_EPISODE:
@@ -1905,27 +2064,17 @@ class Chicken:
         show = self.hungry and self.state != "eating" and not self.dying
         if show:
             bubble_img = self.world.assets["bubble_right" if self.side == "left" else "bubble_left"]
-            if self.bubble_win is None:
-                self.bubble_win, bbg = _make_window(self.world.root)
+            if self.bubble_item is None:
                 self._bubble_w, self._bubble_h = bubble_img.width(), bubble_img.height()
-                self.bubble_canvas = tk.Canvas(
-                    self.bubble_win, width=self._bubble_w, height=self._bubble_h,
-                    highlightthickness=0, bg=bbg,
-                )
-                self.bubble_canvas.pack()
-                self.bubble_item = self.bubble_canvas.create_image(0, 0, anchor="nw", image=bubble_img)
-                self.bubble_win.update_idletasks()
+                self.bubble_item = self.canvas.create_image(0, 0, anchor="nw", image=bubble_img)
             else:
-                self.bubble_canvas.itemconfig(self.bubble_item, image=bubble_img)
+                self.canvas.itemconfig(self.bubble_item, image=bubble_img)
             bx = self.x + self.size / 2 - self._bubble_w / 2
             by = self.y - self._bubble_h + 6
-            self.bubble_win.geometry(f"+{int(bx)}+{int(by)}")
-            self.bubble_win.lift()
-            self.bubble_win.update_idletasks()
-        elif self.bubble_win is not None:
-            self.bubble_win.destroy()
-            self.bubble_win = None
-            self.bubble_canvas = None
+            self.canvas.coords(self.bubble_item, bx, by)
+            self.canvas.tag_raise(self.bubble_item)
+        elif self.bubble_item is not None:
+            self.canvas.delete(self.bubble_item)
             self.bubble_item = None
 
     # -- drawing -------------------------------------------------------
@@ -1966,7 +2115,6 @@ class Chicken:
             self.anim_index = 0
         frame = frames[self.anim_index % len(frames)]
         self.canvas.itemconfig(self.sprite_item, image=frame)
-        self.win.update_idletasks()
         self._sync_bubble()
 
     def start_death(self):
@@ -1983,9 +2131,9 @@ class Chicken:
             self._after_id = None
         self.dying = True
         self.dragging = False
-        if self.bubble_win is not None:
-            self.bubble_win.destroy()
-            self.bubble_win = None
+        if self.bubble_item is not None:
+            self.canvas.delete(self.bubble_item)
+            self.bubble_item = None
         if self.target_seed is not None:
             self.target_seed.claimed_by = None
             self.target_seed = None
@@ -1996,13 +2144,12 @@ class Chicken:
     def _death_tick(self):
         frames = self.world.assets[("feather", self.variant)]
         self.canvas.itemconfig(self.sprite_item, image=frames[self.death_frame % len(frames)])
-        self.win.update_idletasks()
         self.death_hold += 1
         if self.death_hold >= DEATH_HOLD:
             self.death_hold = 0
             self.death_frame += 1
             if self.death_frame >= len(frames) * DEATH_LOOPS:
-                self.win.destroy()
+                self.canvas.delete(self.sprite_item, self.shadow_item)
                 self.world.remove(self)
                 self.world._maybe_finish_shutdown()
                 return
@@ -2077,6 +2224,24 @@ def _load_save():
         return 1, 0
 
 
+def _random_pen_spot(world, size):
+    """A random spot inside the pen for an entity of the given size, nudged
+    away from the barn/feed bag footprint where possible (not load-bearing:
+    any overlap just gets pushed clear the first time that entity moves, or
+    -- for a chicken -- the next time it takes a step)."""
+    fl, ft, fr, fb = world.pen_bounds
+    x, y = fl, ft
+    for _try in range(8):
+        x = random.uniform(fl, fr - size)
+        y = random.uniform(ft, fb - size)
+        if not any(
+            x < ox1 and x + size > ox0 and y < oy1 and y + size > oy0
+            for ox0, oy0, ox1, oy1 in world.obstacles
+        ):
+            break
+    return x, y
+
+
 def _spawn_start_chickens(world, count, adult_size):
     fl, ft, fr, fb = world.pen_bounds
     if count == 1:
@@ -2087,32 +2252,50 @@ def _spawn_start_chickens(world, count, adult_size):
         world.spawn_chicken(random.choice(ADULT_VARIANTS), x, y)
         return
     # a saved count other than 1 (or 0) has no single "natural" spot --
-    # scatter them randomly inside the pen instead, nudging away from the
-    # barn/feed bag footprint where possible (not load-bearing: any
-    # overlap just gets pushed clear the first time that chicken moves)
+    # scatter them randomly inside the pen instead
     for _ in range(count):
-        x, y = fl, ft
-        for _try in range(8):
-            x = random.uniform(fl, fr - adult_size)
-            y = random.uniform(ft, fb - adult_size)
-            if not any(
-                x < ox1 and x + adult_size > ox0 and y < oy1 and y + adult_size > oy0
-                for ox0, oy0, ox1, oy1 in world.obstacles
-            ):
-                break
+        x, y = _random_pen_spot(world, adult_size)
         world.spawn_chicken(random.choice(ADULT_VARIANTS), x, y)
 
 
 def main():
     root = tk.Tk()
-    root.withdraw()
-    world = World(root)
+    root.withdraw()  # avoid flashing a default-sized window before geometry is set below
+    root.title("Chicken Pet")
 
-    # home pen: centered on screen, created first so it stacks underneath
-    # every chicken/seed/feedbag window spawned after it
-    screen_cx = world.screen_w / 2
-    screen_cy = (world.screen_h - BOTTOM_MARGIN) / 2
-    world.pen = Pen(world, screen_cx, screen_cy)
+    canvas = tk.Canvas(root, highlightthickness=0, bg=CANVAS_BG_COLOR)
+    canvas.pack(fill="both", expand=True)
+
+    world = World(root, canvas)
+
+    # the window can never shrink smaller than the pen's own footprint; it
+    # starts a bit larger than that so a strip of free-range grass is
+    # visible from the first launch, capped against the monitor size. The
+    # pen's footprint only depends on world.interior_w/h (a fixed, one-time
+    # layout decision -- see World.__init__), so this can all be computed
+    # before the Pen itself exists
+    pen_w = world.interior_w + 2 * PEN_PAD
+    pen_h = world.interior_h + 2 * PEN_PAD
+    root.minsize(int(pen_w), int(pen_h))
+    monitor_w, monitor_h = root.winfo_screenwidth(), root.winfo_screenheight()
+    margin_w, margin_h = INITIAL_WINDOW_MARGIN
+    initial_w = max(pen_w, min(pen_w + margin_w, monitor_w * 0.95))
+    initial_h = max(pen_h, min(pen_h + margin_h, monitor_h * 0.95))
+    win_x = (monitor_w - initial_w) / 2
+    win_y = (monitor_h - initial_h) / 2
+    root.geometry(f"{int(initial_w)}x{int(initial_h)}+{int(win_x)}+{int(win_y)}")
+    # set canvas_w/h synchronously rather than waiting for the <Configure>
+    # event this geometry request will trigger -- chickens spawn (and take
+    # their first tick) below, before the event loop has even started to
+    # deliver that event
+    world.canvas_w, world.canvas_h = initial_w, initial_h
+
+    # home pen: centered in the window's initial size, created first so it
+    # stacks underneath every chicken/seed/feedbag item spawned after it
+    offset_x = (initial_w - pen_w) / 2
+    offset_y = (initial_h - pen_h) / 2
+    world.pen = Pen(world, offset_x, offset_y)
+    world._extend_grass(0, 0, initial_w, initial_h)
 
     # feed bag: placed beside the barn by the Pen itself -- set up before
     # spawning chickens so a saved count > 1 can be scattered clear of it
@@ -2128,6 +2311,15 @@ def main():
     world.money = money
     world.pen.update_money(world.money)
 
+    canvas.bind("<Configure>", world._on_configure)
+    # the window's native close control (titlebar X, Alt+F4, taskbar close,
+    # ...) would otherwise just tear the whole app down via Tk's own
+    # default WM_DELETE_WINDOW handling -- no save, same as a crash. Route
+    # it through the same save-then-quit path as the barn menu's "Save &
+    # Quit" instead, so closing the window normally never silently loses
+    # progress
+    root.protocol("WM_DELETE_WINDOW", world.save_and_quit)
+    root.deiconify()
     root.mainloop()
 
 
